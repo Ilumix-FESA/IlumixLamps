@@ -1,357 +1,164 @@
-# IlumixLamps
+# Ilumix — Firmware ESP32
+
+Firmware para o dispositivo físico do sistema Ilumix. Controla um LED RGB via MQTT, com suporte a sensor de luminosidade (LDR) e AutoDimmer automático.
+
+---
+
+## Hardware necessário
+
+| Componente | Quantidade |
+|---|---|
+| ESP32 (qualquer variante com WiFi) | 1 |
+| LED RGB (ânodo comum ou cátodo comum) | 1 |
+| Resistores 220Ω | 1 |
+| LDR (fotoresistor) | 1 |
+| Protoboard e jumpers | — |
+
+---
+
+## Dependências
+
+Instale as bibliotecas abaixo pela Arduino IDE (Gerenciador de Bibliotecas):
+
+- **PubSubClient** — Nick O'Leary (MQTT client)
+- **WiFi** — inclusa no pacote ESP32 para Arduino
+
+Pacote ESP32 para Arduino IDE:
+```
+https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+```
+
+---
+
+## Configuração
+
+Edite as constantes no topo do arquivo antes de gravar:
+
+```cpp
+const char* default_SSID       = "SUA_REDE_WIFI";
+const char* default_PASSWORD   = "SUA_SENHA_WIFI";
+const char* default_BROKER_MQTT = "seu-broker.compute-1.amazonaws.com";
+const int   default_BROKER_PORT = 1883;
+```
+
+O `topicPrefix` é o **ID único da lâmpada** no sistema. Deve bater exatamente com o ID cadastrado no backend Ilumix:
+
+```cpp
+const char* topicPrefix = "ID_DA_LAMPADA_NO_BANCO";
+```
+
+Os tópicos MQTT são derivados automaticamente desse prefixo:
+
+| Variável | Tópico |
+|---|---|
+| `TOPICO_SUBSCRIBE` | `/TEF/{id}/cmd` |
+| `TOPICO_PUBLISH_1` | `/TEF/{id}/attrs` |
+| `TOPICO_PUBLISH_2` | `/TEF/{id}/attrs/l` |
+
+---
+
+## Comandos MQTT
+
+O dispositivo escuta no tópico `/TEF/{id}/cmd`. Cada mensagem segue o formato:
 
 ```
-#include <WiFi.h>
-#include <PubSubClient.h>
-#include <math.h>
+{id}@{comando}|{valor}
+```
 
-const char* default_SSID = "DALOIA";
-const char* default_PASSWORD = "Golfinho";
-const char* default_BROKER_MQTT = "ec2-54-87-42-150.compute-1.amazonaws.com";
-const int default_BROKER_PORT = 1883;
-const char* default_TOPICO_SUBSCRIBE = "/TEF/69ff83b2772e1d3da6387c5e/cmd";
-const char* default_TOPICO_PUBLISH_1 = "/TEF/69ff83b2772e1d3da6387c5e/attrs";
-const char* default_TOPICO_PUBLISH_2 = "/TEF/69ff83b2772e1d3da6387c5e/attrs/l";
-const char* default_ID_MQTT = "fiware_69ff83b2772e1d3da6387c5e";
+### Comandos disponíveis
 
-const int PIN_R  = 21;
-const int PIN_G  = 19;
-const int PIN_B  = 18;
-const int PIN_IR = 35;
+| Comando | Valor | Exemplo |
+|---|---|---|
+| `on` | `on` | `abc123@on|on` |
+| `off` | `off` | `abc123@off|off` |
+| `setColor` | `R,G,B` (0–255) | `abc123@setColor|255,0,128` |
+| `setBrightness` | `0–100` (%) | `abc123@setBrightness|75` |
+| `setColorTemperature` | Kelvin (1000–10000) | `abc123@setColorTemperature|4000` |
+| `autoDimmer` | `on` / `off` / `min,max` | `abc123@autoDimmer|20,80` |
 
-const char* topicPrefix = "69ff83b2772e1d3da6387c5e";
+> Para o AutoDimmer com limites: `abc123@autoDimmer|20,80` ativa o modo e define brilho mínimo 20% e máximo 80%.
 
-char* SSID            = const_cast<char*>(default_SSID);
-char* PASSWORD        = const_cast<char*>(default_PASSWORD);
-char* BROKER_MQTT     = const_cast<char*>(default_BROKER_MQTT);
-int   BROKER_PORT     = default_BROKER_PORT;
-char* TOPICO_SUBSCRIBE  = const_cast<char*>(default_TOPICO_SUBSCRIBE);
-char* TOPICO_PUBLISH_1  = const_cast<char*>(default_TOPICO_PUBLISH_1);
-char* TOPICO_PUBLISH_2  = const_cast<char*>(default_TOPICO_PUBLISH_2);
-char* ID_MQTT           = const_cast<char*>(default_ID_MQTT);
+---
 
-WiFiClient   espClient;
-PubSubClient MQTT(espClient);
+## Publicações de estado (attrs)
 
-char          EstadoSaida       = '0';
-unsigned long lastMsgTime       = 0;
-unsigned long lastDimTime       = 0;
-int           lastIrState       = HIGH;
-unsigned long lastIrTriggerTime = 0;
-const unsigned long debounceDelay = 500;
+O dispositivo publica no tópico `/TEF/{id}/attrs` para reportar seu estado ao backend:
 
-int   currentR = 255;
-int   currentG = 255;
-int   currentB = 255;
+| Payload | Significado |
+|---|---|
+| `s|on` | Lâmpada ligada |
+| `s|off` | Lâmpada desligada |
+| `c|255,0,128` | Cor atual (RGB) |
+| `b|75` | Brilho atual (%) |
+| `ad|on` / `ad|off` | AutoDimmer ativo/inativo |
+| `mind|20` | Brilho mínimo do AutoDimmer |
+| `maxd|80` | Brilho máximo do AutoDimmer |
 
-float smoothedLuminosityRaw = 0;
-int   currentLuminosity     = 0;
-const float alpha           = 0.5;
+A luminosidade ambiente é publicada a cada 5 segundos no tópico `/TEF/{id}/attrs/l` como um valor de 0 a 100.
 
-bool autoDimmerEnabled = true;
-int  minDim            = 0;
-int  maxDim            = 100;
-int  manualBrightness  = 100;
+---
 
-// ──────────────────────────────────────────────
-void initSerial() { Serial.begin(115200); }
+## Funcionalidades
 
-void initWiFi() {
-    delay(10);
-    Serial.println("------Conexao WI-FI------");
-    Serial.print("Conectando-se na rede: ");
-    Serial.println(SSID);
-    reconectWiFi();
-}
+### AutoDimmer
+Quando ativado, o LDR lê a luminosidade ambiente (GPIO 34) e ajusta o brilho do LED automaticamente dentro da faixa `[minDim, maxDim]`. O valor é suavizado com filtro exponencial (α = 0.5) para evitar flickering.
 
-void initMQTT() {
-    MQTT.setServer(BROKER_MQTT, BROKER_PORT);
-    MQTT.setCallback(mqtt_callback);
-}
+Se um brilho manual (`setBrightness`) for definido enquanto o AutoDimmer estiver ativo, o valor manual passa a ser o teto dinâmico do dimmer.
 
-void setup() {
-    InitOutput();
-    initSerial();
-    initWiFi();
-    initMQTT();
-    delay(5000);
-    MQTT.publish(TOPICO_PUBLISH_1, "s|off");
-}
+### Temperatura de cor (Kelvin → RGB)
+O comando `setColorTemperature` converte o valor em Kelvin para RGB usando o algoritmo de aproximação de Tanner Helland. Valores típicos:
 
-void loop() {
-    VerificaConexoesWiFIEMQTT();
-    MQTT.loop();
+| Kelvin | Aparência |
+|---|---|
+| 2200 K | Vela — laranja quente |
+| 2700 K | Incandescente |
+| 4000 K | Neutro / branco natural |
+| 5000 K | Luz do dia |
+| 6500 K | Frio / azulado |
 
-    unsigned long now = millis();
+### Reconexão automática
+O dispositivo verifica a conexão WiFi e MQTT a cada ciclo do `loop()`. Em caso de queda, tenta reconectar automaticamente. Ao reconectar ao broker, o backend Ilumix detecta o evento via `s|off` e restaura o último estado salvo (cor, brilho, modo) automaticamente.
 
-    checkIRSensor();
+---
 
-    if (now - lastDimTime > 50) {
-        lastDimTime = now;
-        readAndDimLED();
-    }
+## Fluxo de inicialização
 
-    if (now - lastMsgTime > 5000) {
-        lastMsgTime = now;
-        EnviaEstadoOutputMQTT();
-        publishDadosSensores();
-    }
-}
+```
+setup()
+  ├─ InitOutput()        → pisca o LED 5x como sinal de boot
+  ├─ initSerial()        → Serial 115200 baud
+  ├─ initWiFi()          → conecta ao WiFi
+  ├─ initMQTT()          → configura broker e callback
+  └─ publish "s|off"     → notifica o backend que o dispositivo ligou
+```
 
-// ──────────────────────────────────────────────
-void checkIRSensor() {
-    int irState = digitalRead(PIN_IR);
-    unsigned long now = millis();
+---
 
-    if (irState == LOW && lastIrState == HIGH && (now - lastIrTriggerTime > debounceDelay)) {
-        lastIrTriggerTime = now;
-        Serial.println("- Movimento no IR detectado!");
+## Integração com o backend Ilumix
 
-        if (EstadoSaida == '0') {
-            EstadoSaida = '1';
-            updateSmartLED();
-            Serial.println("- Estado Alterado por IR: LIGAR");
-        } else {
-            EstadoSaida = '0';
-            setcolor(0, 0, 0);
-            Serial.println("- Estado Alterado por IR: DESLIGAR");
-        }
-        EnviaEstadoOutputMQTT();
-    }
-    lastIrState = irState;
-}
+Este firmware foi desenvolvido para funcionar com a API Ilumix (ASP.NET Core + MongoDB). O backend:
 
-void reconectWiFi() {
-    if (WiFi.status() == WL_CONNECTED) return;
-    WiFi.begin(SSID, PASSWORD);
-    while (WiFi.status() != WL_CONNECTED) {
-        delay(100);
-        Serial.print(".");
-    }
-    Serial.println();
-    Serial.println("Conectado com sucesso na rede ");
-    Serial.println(SSID);
-    Serial.print("IP obtido: ");
-    Serial.println(WiFi.localIP());
-    digitalWrite(PIN_R, LOW);
-    digitalWrite(PIN_G, LOW);
-    digitalWrite(PIN_B, LOW);
-}
+1. Recebe `s|off` via `MqttSyncService` ao detectar reconexão
+2. Consulta o MongoDB para o último estado salvo
+3. Reenvia os comandos de restauração na ordem: temperatura → brilho/dimmer → cor → ligar
 
-void setcolor(int r, int g, int b) {
-    analogWrite(PIN_R, r);
-    analogWrite(PIN_G, g);
-    analogWrite(PIN_B, b);
-}
+Isso garante que a lâmpada sempre inicie com o estado exato em que estava antes de perder energia ou conexão.
 
-// ──────────────────────────────────────────────
-void mqtt_callback(char* topic, byte* payload, unsigned int length) {
-    String msg;
-    for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
-    msg.trim();
-    Serial.println("Mensagem recebida: " + msg);
+---
 
-    String onTopic         = String(topicPrefix) + "@on|";
-    String offTopic        = String(topicPrefix) + "@off|";
-    String colorTopic      = String(topicPrefix) + "@setcolor|";
-    String autoDimmerTopic = String(topicPrefix) + "@autodimmer|";
-    String brightnessTopic = String(topicPrefix) + "@setbrightness|";
-    String colorTempTopic  = String(topicPrefix) + "@setcolortemperature|";
+## Estrutura do código
 
-    String cmdexeTopic = "/TEF/" + String(topicPrefix) + "/cmdexe";
-
-    if (msg.startsWith(onTopic)) {
-        EstadoSaida = '1';
-        updateSmartLED();
-        MQTT.publish(cmdexeTopic.c_str(), (String(topicPrefix) + "@on|on").c_str());
-        Serial.println("- Comando executado: LIGAR");
-    }
-
-    else if (msg.startsWith(offTopic)) {
-        EstadoSaida = '0';
-        setcolor(0, 0, 0);
-        MQTT.publish(cmdexeTopic.c_str(), (String(topicPrefix) + "@off|off").c_str());
-        Serial.println("- Comando executado: DESLIGAR");
-    }
-
-    else if (msg.startsWith(colorTopic)) {
-        String value = msg.substring(colorTopic.length());
-        value.trim();
-
-        int r = value.substring(0, value.indexOf(',')).toInt();
-        value = value.substring(value.indexOf(',') + 1);
-        int g = value.substring(0, value.indexOf(',')).toInt();
-        int b = value.substring(value.indexOf(',') + 1).toInt();
-
-        currentR = r; currentG = g; currentB = b;
-        if (EstadoSaida == '1') updateSmartLED();
-
-        String colorValue = String(r) + "," + String(g) + "," + String(b);
-        MQTT.publish(cmdexeTopic.c_str(), (String(topicPrefix) + "@setcolor|" + colorValue).c_str());
-        delay(50);
-        MQTT.publish(TOPICO_PUBLISH_1, ("c|" + colorValue).c_str());
-        Serial.println("- Comando executado: COR → " + colorValue);
-    }
-
-    else if (msg.startsWith(brightnessTopic)) {
-        String value = msg.substring(brightnessTopic.length());
-        value.trim();
-        manualBrightness = value.toInt();
-        // NÃO desativa o autoDimmer — manualBrightness vira o teto máximo do dimmer
-
-        if (EstadoSaida == '1') updateSmartLED();
-
-        MQTT.publish(cmdexeTopic.c_str(), (String(topicPrefix) + "@setbrightness|" + value).c_str());
-        MQTT.publish(TOPICO_PUBLISH_1, ("b|" + value).c_str());
-        Serial.println("- Comando executado: BRILHO TETO → " + value + "%");
-    }
-
-    else if (msg.startsWith(colorTempTopic)) {
-        String value = msg.substring(colorTempTopic.length());
-        value.trim();
-        int kelvin = value.toInt();
-
-        float temp = kelvin / 100.0;
-        int r, g, b;
-
-        if (temp <= 66) {
-            r = 255;
-            g = constrain(99.4708025861  * log(temp) - 161.1195681661, 0, 255);
-            b = (temp <= 19) ? 0 : constrain(138.5177312231 * log(temp - 10) - 305.0447927307, 0, 255);
-        } else {
-            r = constrain(329.698727446  * pow(temp - 60, -0.1332047592), 0, 255);
-            g = constrain(288.1221695283 * pow(temp - 60, -0.0755148492), 0, 255);
-            b = 255;
-        }
-
-        currentR = r; currentG = g; currentB = b;
-        if (EstadoSaida == '1') updateSmartLED();
-
-        MQTT.publish(cmdexeTopic.c_str(), (String(topicPrefix) + "@setcolortemperature|" + value).c_str());
-        String colorValue = String(r) + "," + String(g) + "," + String(b);
-        MQTT.publish(TOPICO_PUBLISH_1, ("c|" + colorValue).c_str());
-        Serial.println("- Comando executado: TEMPERATURA → " + value + "K");
-    }
-
-    else if (msg.startsWith(autoDimmerTopic)) {
-        String value = msg.substring(autoDimmerTopic.length());
-        value.trim();
-
-        if (value == "off") {
-            autoDimmerEnabled = false;
-            MQTT.publish(TOPICO_PUBLISH_1, "ad|off");
-            Serial.println("- Comando executado: AutoDimmer DESATIVADO");
-        } else if (value == "on") {
-            autoDimmerEnabled = true;
-            MQTT.publish(TOPICO_PUBLISH_1, "ad|on");
-            Serial.println("- Comando executado: AutoDimmer ATIVADO");
-        } else {
-            int sep = value.indexOf(',');
-            if (sep != -1) {
-                minDim = value.substring(0, sep).toInt();
-                maxDim = value.substring(sep + 1).toInt();
-                autoDimmerEnabled = true;
-                MQTT.publish(TOPICO_PUBLISH_1, "ad|on");
-                MQTT.publish(TOPICO_PUBLISH_1, ("mind|" + String(minDim)).c_str());
-                MQTT.publish(TOPICO_PUBLISH_1, ("maxd|" + String(maxDim)).c_str());
-                Serial.println("- AutoDimmer BOUNDS → Min:" + String(minDim) + "% Max:" + String(maxDim) + "%");
-            }
-        }
-
-        if (EstadoSaida == '1') updateSmartLED();
-        MQTT.publish(cmdexeTopic.c_str(), (String(topicPrefix) + "@autodimmer|" + value).c_str());
-    }
-}
-
-// ──────────────────────────────────────────────
-void VerificaConexoesWiFIEMQTT() {
-    if (!MQTT.connected()) reconnectMQTT();
-    reconectWiFi();
-}
-
-void EnviaEstadoOutputMQTT() {
-    MQTT.publish(TOPICO_PUBLISH_1, EstadoSaida == '1' ? "s|on" : "s|off");
-}
-
-void InitOutput() {
-    pinMode(PIN_R,  OUTPUT);
-    pinMode(PIN_G,  OUTPUT);
-    pinMode(PIN_B,  OUTPUT);
-    pinMode(PIN_IR, INPUT);
-    digitalWrite(PIN_R, LOW);
-    digitalWrite(PIN_G, LOW);
-    digitalWrite(PIN_B, LOW);
-
-    boolean toggle = false;
-    for (int i = 0; i <= 10; i++) {
-        toggle = !toggle;
-        digitalWrite(PIN_R, toggle);
-        digitalWrite(PIN_G, toggle);
-        digitalWrite(PIN_B, toggle);
-        delay(200);
-    }
-}
-
-void reconnectMQTT() {
-    while (!MQTT.connected()) {
-        Serial.print("* Tentando conectar ao broker: ");
-        Serial.println(BROKER_MQTT);
-        if (MQTT.connect(ID_MQTT)) {
-            Serial.println("Conectado ao broker MQTT!");
-            MQTT.subscribe(TOPICO_SUBSCRIBE);
-            // Sinaliza ao backend para restaurar o estado salvo no banco
-            MQTT.publish(TOPICO_PUBLISH_1, "s|off");
-        } else {
-            Serial.println("Falha. Nova tentativa em 2s...");
-            delay(2000);
-        }
-    }
-}
-
-void readAndDimLED() {
-    const int potPin  = 34;
-    int sensorValue   = analogRead(potPin);
-
-    smoothedLuminosityRaw = (alpha * sensorValue) + ((1.0 - alpha) * smoothedLuminosityRaw);
-    // Físico: LDR alta tensão = ambiente claro = reduz LED
-    currentLuminosity = constrain(map((int)smoothedLuminosityRaw, 0, 4095, 0, 100), 0, 100);
-
-    if (EstadoSaida == '1') updateSmartLED();
-}
-
-void updateSmartLED() {
-    float dimFactor;
-
-    if (!autoDimmerEnabled) {
-        // AutoDimmer off → brilho fixo exato
-        dimFactor = constrain(manualBrightness, 0, 100) / 100.0;
-    } else {
-        // AutoDimmer on → escala entre minDim% e manualBrightness%
-        // manualBrightness é o teto: ambiente 0% = manualBrightness%, ambiente 100% = minDim%
-        int effectiveMax = constrain(manualBrightness, minDim, 100);
-        int mappedDim    = map(currentLuminosity, 0, 100, effectiveMax, minDim);
-        dimFactor = constrain(mappedDim, 0, 100) / 100.0;
-    }
-
-    setcolor((int)(currentR * dimFactor),
-             (int)(currentG * dimFactor),
-             (int)(currentB * dimFactor));
-}
-
-void publishDadosSensores() {
-    MQTT.publish(TOPICO_PUBLISH_2, String(currentLuminosity).c_str());
-
-    int brilhoAtual;
-    if (EstadoSaida == '0') {
-        brilhoAtual = 0;
-    } else if (autoDimmerEnabled) {
-        int effectiveMax = constrain(manualBrightness, minDim, 100);
-        brilhoAtual = constrain(map(currentLuminosity, 0, 100, effectiveMax, minDim), 0, 100);
-    } else {
-        brilhoAtual = constrain(manualBrightness, 0, 100);
-    }
-
-    MQTT.publish(TOPICO_PUBLISH_1, ("b|" + String(brilhoAtual)).c_str());
-}
-
+```
+firmware.ino
+├── Configuração WiFi/MQTT       (initWiFi, initMQTT, reconectWiFi, reconnectMQTT)
+├── Callback de comandos         (mqtt_callback)
+│   ├── on / off
+│   ├── setColor
+│   ├── setBrightness
+│   ├── setColorTemperature
+│   └── autoDimmer
+├── Sensor IR                    (checkIRSensor)
+├── Leitura do LDR               (readAndDimLED)
+├── Atualização do LED           (updateSmartLED, setColor)
+└── Publicação de estado         (EnviaEstadoOutputMQTT, publishDadosSensores)
 ```
